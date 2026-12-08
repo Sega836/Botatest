@@ -1,1 +1,3 @@
-ЩАССССС
+pandas
+requests
+python-telegram-bot
