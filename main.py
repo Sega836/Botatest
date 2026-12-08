@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ЖУК-БОТ  v3.0
+ЖУК-БОТ  v3.1
 =============
 Полная совместимость со старыми базами данных (Users.csv, Sulki.csv, ex.csv,
 analytics.csv, bugs_list.json, mapping.json). При первом запуске бот сам
@@ -18,9 +18,10 @@ analytics.csv, bugs_list.json, mapping.json). При первом запуске
    /chats, /topgroups, /promos, /events (+ улучшены /stats, /groups, /globaltop).
 4) Все новые метрики попадают в файл полной аналитики (/fullreport).
 5) Все данные пишутся на старые пути (DATA_DIR), формат CSV сохранён.
-6) /game КОЛИЧЕСТВО КОД — розыгрыш: через 5 минут анонс в канале и рассылка
-   по группам. Участие: /promo КОД в личке с ботом -> карточка жука приходит
-   в группу, где игрок играл последним.
+6) /game КОЛИЧЕСТВО КОД — розыгрыш создаётся сразу, без задержки. Бот не пишет
+   в канал: он только спрашивает кнопками, разослать ли по чатам рекламу о том,
+   что в канале есть промокод. Участие: /promo КОД в личке с ботом -> карточка
+   жука приходит в группу, где игрок играл последним.
 7) /spin — 1 раз в 12 часов на группу, шанс 15% сбросить кулдаун всей группы.
 
 УСТАНОВКА
@@ -108,8 +109,7 @@ COOLDOWN_HOURS = 12                 # кулдаун /bugs
 SPIN_COOLDOWN_HOURS = 12            # /spin: 1 раз в 12 часов на группу
 SPIN_RESET_CHANCE = 0.15            # 15% шанс сбросить кулдаун всей группы
 
-PROMO_DELAY_MINUTES = int(os.environ.get("PROMO_DELAY_MINUTES", "5"))
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "@zuukbotchanel")
+PROMO_WORKER_INTERVAL = 5           # как часто проверяем запросы на рассылку (сек)
 CHANNEL_URL = os.environ.get("CHANNEL_URL", "https://t.me/zuukbotchanel")
 CHANNEL_TITLE = os.environ.get("CHANNEL_TITLE", "@zuukbotchanel")
 
@@ -295,7 +295,7 @@ CHATS_COLUMNS = ["chat_id", "title", "chat_type", "first_seen_at", "added_at",
                  "added_by", "left_at", "member_count", "active", "last_seen_at", "source"]
 PROMOS_COLUMNS = ["code", "amount", "winners_left", "created_at", "created_by",
                   "announce_at", "announced_at", "broadcasted_at", "channel_message_id",
-                  "status", "claims_count", "attempts"]
+                  "status", "claims_count", "attempts", "broadcast_status"]
 CLAIMS_COLUMNS = ["code", "user_id", "username", "chat_id", "bug_name", "claimed_at"]
 SPINS_COLUMNS = ["chat_id", "last_spin_at", "total_spins", "total_resets", "last_user_id"]
 
@@ -431,7 +431,7 @@ def load_promos() -> pd.DataFrame:
     if df.empty:
         return pd.DataFrame(columns=PROMOS_COLUMNS)
     df = _to_str(df, ["code", "created_at", "announce_at", "announced_at",
-                      "broadcasted_at", "status"])
+                      "broadcasted_at", "status", "broadcast_status"])
     df["code"] = df["code"].str.strip().str.upper()
     for c in ("amount", "winners_left", "claims_count", "attempts", "channel_message_id"):
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0).astype(int)
@@ -497,6 +497,38 @@ def init_csv_files():
         save_users(users)
 
     _backfill_chats()
+    _migrate_promos()
+
+
+def _migrate_promos():
+    """Совместимость с прошлой версией: старые «pending» промокоды делаем активными."""
+    try:
+        try:
+            raw_cols = (list(pd.read_csv(PROMOS_FILE, nrows=0).columns)
+                        if os.path.getsize(PROMOS_FILE) else [])
+        except Exception:
+            raw_cols = []
+
+        promos = load_promos()
+        changed = bool(set(PROMOS_COLUMNS) - set(raw_cols)) and not promos.empty
+        for i, row in promos.iterrows():
+            status = str(row.get("status", "")).strip()
+            if status == "pending":
+                promos.at[i, "status"] = "active"
+                if not str(row.get("announced_at", "")).strip():
+                    promos.at[i, "announced_at"] = _now_iso()
+                if not str(row.get("broadcast_status", "")).strip():
+                    promos.at[i, "broadcast_status"] = "declined"
+                changed = True
+            # прерванная рассылка (бот упал) -> продолжим после старта
+            if str(row.get("broadcast_status", "")).strip() == "sending":
+                promos.at[i, "broadcast_status"] = "pending"
+                changed = True
+        if changed:
+            save_promos(promos)
+            logger.info("promos.csv обновлён под новую версию")
+    except Exception as e:
+        logger.warning("Не удалось обновить promos.csv: %s", e)
 
 
 def _backfill_chats():
@@ -1401,10 +1433,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Привет! Я <b>Жук-Бот</b> — бот для чатов.\n"
             f"Смысл бота: раз в {COOLDOWN_HOURS} часов игрок может прописать /bugs "
             f"и получить случайного жука.\n\n"
-            f"🎁 Промокод из розыгрыша вводится здесь: <code>/promo КОД</code>\n"
-            f"🎡 /spin работает в группах — 1 раз в {SPIN_COOLDOWN_HOURS} ч, "
-            f"шанс {int(SPIN_RESET_CHANCE * 100)}% сбросить кулдаун всей группы.\n\n"
-            f"Канал с розыгрышами: {CHANNEL_TITLE}\n"
             f"Вопросы: /help"
         )
         keyboard = [[InlineKeyboardButton(
@@ -1437,8 +1465,10 @@ async def bugs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             minutes = int((remaining.total_seconds() % 3600) // 60)
             await update.message.reply_text(
                 f"⏳ Кулдаун! Следующий жук через {hours} ч. {minutes} мин.\n\n"
-                f"Хочешь убрать кулдаун — /ref или попробуй /spin "
-                f"(шанс {int(SPIN_RESET_CHANCE * 100)}% сбросить кулдаун всей группе)"
+                f"🎁 /ref — за каждого приглашённого друга даём 3 жука "
+                f"и сбрасываем кулдаун всей группе.\n"
+                f"🎡 Или попробуй /spin — шанс {int(SPIN_RESET_CHANCE * 100)}% "
+                f"сбросить кулдаун группы."
             )
             return
 
@@ -1483,8 +1513,7 @@ async def new_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     ensure_chat(chat, "added", update.effective_user.id if update.effective_user else None)
     await update.message.reply_text(
-        "👋 Привет! Я готов к работе. Напиши /bugs, чтобы начать ловить жуков!\n"
-        f"🎁 Розыгрыши и промокоды: {CHANNEL_TITLE}"
+        "👋 Привет! Я готов к работе. Напиши /bugs, чтобы начать ловить жуков!"
     )
 
 
@@ -1503,18 +1532,11 @@ async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
     now_present = new_status in ("member", "administrator", "creator")
 
     if was_absent and now_present:
+        # Только регистрируем группу: приветствие отправляет new_chat_member,
+        # чтобы не было двух сообщений подряд.
         ensure_chat(chat, "added", cm.from_user.id if cm.from_user else None)
         log_event(cm.from_user.id if cm.from_user else None, chat.id, "group_added",
                   chat.title or "")
-        try:
-            await context.bot.send_message(
-                chat_id=chat.id,
-                text=("✅ Бот на месте!\n\n🐞 /bugs — поймать жука\n"
-                      f"🎡 /spin — шанс сбросить кулдаун всей группе\n"
-                      f"🎁 Розыгрыши: {CHANNEL_TITLE}")
-            )
-        except Exception:
-            pass
     elif new_status in ("left", "kicked") and not now_present:
         mark_chat_left(chat.id)
         log_event(cm.from_user.id if cm.from_user else None, chat.id, "group_left",
@@ -1591,19 +1613,16 @@ async def top_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "🐞 <b>Охота на жуков — Справка</b>\n\n"
-        "📜 <b>Игроку:</b>\n"
+        "📜 <b>Доступные команды:</b>\n"
         "• /bugs — Поймать жука (раз в 12 часов)\n"
         "• /spin — Прокрутка: 1 раз в 12 ч на группу, шанс 15% сбросить кулдаун всей группе\n"
         "• /promo КОД — Ввести промокод из розыгрыша (в личке с ботом)\n"
         "• /ref — Реферальная ссылка (+3 жука)\n"
         "• /profile — Моя коллекция\n"
         "• /top — Топ игроков группы\n"
-        "• /help — Помощь\n\n"
-        f"🎁 Канал с розыгрышами: {CHANNEL_TITLE}\n"
-        "👑 Админ-команды: /adminhelp"
+        "• /help — Помощь"
     )
-    await update.message.reply_text(text, parse_mode=ParseMode.HTML,
-                                    disable_web_page_preview=True)
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
 
 async def adminhelp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1629,7 +1648,7 @@ async def adminhelp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• /globaltop — Глобальный топ игроков\n\n"
         "🎁 <b>Розыгрыши:</b>\n"
         "• <code>/game 10 КОД</code> — создать розыгрыш (10 карточек)\n"
-        "   Через 5 минут анонс в канале + рассылка по группам\n\n"
+        "   Промокод активен сразу, бот спросит про рассылку по чатам\n\n"
         "🛠 <b>Управление:</b>\n"
         "• /an (ответом) — Рассылка\n"
         "• /do — Скачать базы данных\n"
@@ -2426,12 +2445,15 @@ async def promos_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     text = "🎁 <b>РОЗЫГРЫШИ И ПРОМОКОДЫ</b>\n\n"
+    bc_labels = {"pending": "⏳ в очереди", "done": "✅ разослана",
+                 "declined": "❌ без рассылки", "": "— не спрашивали"}
     for _, p in promos.tail(15).iterrows():
         code = p["code"]
         used = int((claims["code"] == code).sum()) if not claims.empty else 0
+        bc = str(p.get("broadcast_status", "")).strip()
         text += (f"<code>{esc(code)}</code> — {used}/{_num(p['amount'])} карточек\n"
                  f"    статус: <b>{esc(p['status'])}</b> · создан {fmt_dt(p['created_at'], '%d.%m %H:%M')}\n"
-                 f"    анонс: {fmt_dt(p['announced_at'], '%d.%m %H:%M')}\n")
+                 f"    рассылка: {bc_labels.get(bc, esc(bc))}\n")
     if not claims.empty:
         text += "\n🏆 <b>Последние активации:</b>\n"
         for _, c in claims.tail(10).iterrows():
@@ -2496,13 +2518,14 @@ def create_promo(code: str, amount: int, admin_id: int):
         "winners_left": amount,
         "created_at": now.isoformat(),
         "created_by": int(admin_id),
-        "announce_at": (now + timedelta(minutes=PROMO_DELAY_MINUTES)).isoformat(),
-        "announced_at": "",
+        "announce_at": now.isoformat(),
+        "announced_at": now.isoformat(),
         "broadcasted_at": "",
         "channel_message_id": 0,
-        "status": "pending",
+        "status": "active",
         "claims_count": 0,
         "attempts": 0,
+        "broadcast_status": "",
     }
     promos = pd.concat([promos, pd.DataFrame([new_row])], ignore_index=True)
     save_promos(promos)
@@ -2580,23 +2603,29 @@ def claim_promo(code: str, user_id: int, username: str, chat_id: int, bug_name: 
     return {"ok": True, "left": left, "amount": _num(promos.at[i, "amount"])}
 
 
-def _channel_post_text(code: str, amount: int, bot_username: str) -> str:
-    return (
-        "🎁 <b>РОЗЫГРЫШ ПРОМОКОДА</b>\n\n"
-        f"Код: <code>{esc(code)}</code>\n"
-        f"Призовых карточек: <b>{amount}</b>\n\n"
-        "Как забрать карточку:\n"
-        f"1️⃣ Открой бота @{esc(bot_username)} в личных сообщениях\n"
-        f"2️⃣ Отправь ему <code>/promo {esc(code)}</code>\n\n"
-        "Карточка жука придёт в группу, где ты играл последним.\n"
-        "Один человек — одна карточка, пока не закончатся призовые."
-    )
+_BROADCAST_LOCK = None
+
+
+def _broadcast_lock():
+    """Один замок на все рассылки: кнопка и фоновый воркер не должны дублировать."""
+    global _BROADCAST_LOCK
+    if _BROADCAST_LOCK is None:
+        _BROADCAST_LOCK = asyncio.Lock()
+    return _BROADCAST_LOCK
+
+
+async def _spawn(app, coro):
+    """Запускает фоновую задачу и держит ссылку, чтобы её не собрал GC."""
+    task = asyncio.create_task(coro)
+    app.bot_data.setdefault("bg_tasks", set()).add(task)
+    task.add_done_callback(lambda t: app.bot_data["bg_tasks"].discard(t))
+    return task
 
 
 def _broadcast_text(amount: int) -> str:
     return (
         "🎁 <b>РОЗЫГРЫШ!</b>\n\n"
-        f"В канале <a href=\"{CHANNEL_URL}\">{esc(CHANNEL_TITLE)}</a> опубликован "
+        f"В канале <a href=\"{CHANNEL_URL}\">{esc(CHANNEL_TITLE)}</a> есть "
         f"промокод на <b>{amount}</b> карточек.\n\n"
         "Зайди в канал, скопируй код и отправь боту в личку:\n"
         "<code>/promo КОД</code>\n\n"
@@ -2604,133 +2633,85 @@ def _broadcast_text(amount: int) -> str:
     )
 
 
-async def _process_due_promos(app):
-    """Публикует промокоды, у которых подошло время анонса.
-
-    Устойчиво к перезапускам: если бот упал между постом в канале и рассылкой,
-    после старта рассылка будет доделана (флаг broadcasted_at).
-    """
-    promos = load_promos()
-    if promos.empty:
-        return
-    now = _now()
-    bot_username = app.bot.username or "bot"
-
-    for i, row in promos.iterrows():
-        status = str(row.get("status", "")).strip()
-        if status in ("finished", "expired"):
-            continue
-        broadcasted = str(row.get("broadcasted_at", "")).strip()
-        if broadcasted and broadcasted.lower() not in ("nan", "none"):
-            continue
-        at = parse_dt(row["announce_at"])
-        if at is None or at > now:
-            continue
-
-        code = str(row["code"]).upper()
-        amount = _num(row["amount"], 0)
-        attempts = _num(row.get("attempts"), 0)
-        channel_msg = _num(row.get("channel_message_id"), 0)
-
-        # 1. Пост в канале (без него промокод негде взять)
-        if channel_msg == 0:
-            try:
-                sent = await app.bot.send_message(
-                    chat_id=CHANNEL_ID,
-                    text=_channel_post_text(code, amount, bot_username),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton(
-                            "🎁 Забрать карточку",
-                            url=f"https://t.me/{bot_username}?start=promo_{code}")
-                    ]]),
-                )
-                promos.at[i, "channel_message_id"] = sent.message_id
-                promos.at[i, "announced_at"] = _now_iso()
-                promos.at[i, "status"] = "active"
-                save_promos(promos)
-                logger.info("Промокод %s опубликован в канале", code)
-            except Exception as e:
-                attempts += 1
-                promos.at[i, "attempts"] = attempts
-                save_promos(promos)
-                logger.warning("Не удалось опубликовать промокод %s в канале: %s", code, e)
-                if attempts in (1, 20, 100) and ADMIN_ID:
-                    try:
-                        await app.bot.send_message(
-                            chat_id=ADMIN_ID,
-                            text=(f"⚠️ Не могу опубликовать промокод <code>{esc(code)}</code> "
-                                  f"в канале {esc(CHANNEL_ID)}.\n\n"
-                                  f"Проверь, что бот — админ канала и может писать сообщения.\n"
-                                  f"Ошибка: <code>{esc(e)}</code>\n\n"
-                                  f"Повторяю попытку каждые 20 секунд."),
-                            parse_mode=ParseMode.HTML,
-                        )
-                    except Exception:
-                        pass
-                if attempts >= 200:
-                    promos.at[i, "status"] = "expired"
-                    save_promos(promos)
-                continue
-        else:
-            # канал уже опубликован, но рассылка не ушла (например, бот перезапустился)
-            if not str(row.get("announced_at", "")).strip():
-                promos.at[i, "announced_at"] = _now_iso()
-            promos.at[i, "status"] = "active"
-            save_promos(promos)
-
-        # 2. Рассылка по группам
-        chat_ids = all_chat_ids()
-        ok, failed = 0, 0
-        for cid in chat_ids:
-            try:
-                await app.bot.send_message(
-                    chat_id=cid,
-                    text=_broadcast_text(amount),
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=InlineKeyboardMarkup([[
-                        InlineKeyboardButton("📢 За кодом в канал", url=CHANNEL_URL)
-                    ]]),
-                    disable_web_page_preview=True,
-                )
-                ok += 1
-                await asyncio.sleep(0.05)
-            except Exception as e:
-                failed += 1
-                err = str(e).lower()
-                if any(s in err for s in ("kicked", "not found", "deactivated",
-                                          "chat not found", "user is deactivated")):
-                    mark_chat_left(cid)
-                elif "too many requests" in err or "retry after" in err:
-                    await asyncio.sleep(3)
-        promos.at[i, "broadcasted_at"] = _now_iso()
-        save_promos(promos)
-        logger.info("Промокод %s: рассылка ok=%s fail=%s", code, ok, failed)
-
+async def _send_promo_broadcast(app, code: str, amount: int):
+    """Рассылает рекламу о промокоде по всем группам. Возвращает (ok, failed)."""
+    chat_ids = all_chat_ids()
+    ok, failed = 0, 0
+    for cid in chat_ids:
         try:
             await app.bot.send_message(
-                chat_id=ADMIN_ID,
-                text=(f"✅ Розыгрыш <code>{esc(code)}</code> запущен.\n"
-                      f"Карточек: <b>{amount}</b>\n"
-                      f"Рассылка: успешно {ok}, ошибок {failed}\n\n"
-                      f"Следить: /promos"),
+                chat_id=cid,
+                text=_broadcast_text(amount),
                 parse_mode=ParseMode.HTML,
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("📢 За кодом в канал", url=CHANNEL_URL)
+                ]]),
+                disable_web_page_preview=True,
             )
-        except Exception:
-            pass
+            ok += 1
+            await asyncio.sleep(0.05)
+        except Exception as e:
+            failed += 1
+            err = str(e).lower()
+            if any(s in err for s in ("kicked", "not found", "deactivated",
+                                      "chat not found", "user is deactivated")):
+                mark_chat_left(cid)
+            elif "too many requests" in err or "retry after" in err:
+                await asyncio.sleep(3)
+    logger.info("Промокод %s: рассылка ok=%s fail=%s", code, ok, failed)
+    return ok, failed
+
+
+async def _process_pending_broadcasts(app):
+    """Выполняет рассылки, которые админ подтвердил кнопкой «Да, разослать».
+
+    Устойчиво к перезапускам: если бот упал во время рассылки, после старта
+    она продолжится (флаг broadcast_status).
+    """
+    async with _broadcast_lock():
+        promos = load_promos()
+        if promos.empty:
+            return
+        for i, row in promos.iterrows():
+            if str(row.get("broadcast_status", "")).strip() != "pending":
+                continue
+            if str(row.get("broadcasted_at", "")).strip():
+                continue
+
+            code = str(row["code"]).upper()
+            amount = _num(row["amount"], 0)
+
+            ok, failed = await _send_promo_broadcast(app, code, amount)
+
+            promos.at[i, "broadcasted_at"] = _now_iso()
+            promos.at[i, "broadcast_status"] = "done"
+            promos.at[i, "attempts"] = _num(row.get("attempts"), 0) + 1
+            save_promos(promos)
+
+            try:
+                await app.bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=(f"✅ Рассылка по промокоду <code>{esc(code)}</code> завершена.\n"
+                          f"Карточек: <b>{amount}</b>\n"
+                          f"Успешно: {ok}, ошибок: {failed}\n\n"
+                          f"Следить: /promos"),
+                    parse_mode=ParseMode.HTML,
+                )
+            except Exception:
+                pass
 
 
 async def promo_worker(app):
-    """Фоновый воркер: анонсы розыгрышей. Не требует APScheduler."""
-    await asyncio.sleep(5)
+    """Фоновый воркер рассылок. Не требует APScheduler."""
+    await asyncio.sleep(2)
     while True:
         try:
-            await _process_due_promos(app)
+            await _process_pending_broadcasts(app)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("promo_worker error")
-        await asyncio.sleep(20)
+        await asyncio.sleep(PROMO_WORKER_INTERVAL)
 
 
 async def game_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2742,10 +2723,10 @@ async def game_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Формат: <code>/game КОЛИЧЕСТВО КОД</code>\n"
         "Пример: <code>/game 10 ZUUK2026</code>\n\n"
         "• КОЛИЧЕСТВО — сколько карточек разыгрываем\n"
-        f"• Через {PROMO_DELAY_MINUTES} мин. промокод публикуется в канале "
-        f"{esc(CHANNEL_TITLE)} и уходит анонс по группам\n"
+        "• Промокод создаётся сразу и сразу работает\n"
         "• Участие: <code>/promo КОД</code> в личке с ботом\n"
-        "• Карточка приходит в группу, где игрок играл последним"
+        "• Карточка приходит в группу, где игрок играл последним\n"
+        "• После создания бот спросит, рассылать ли рекламу по чатам"
     )
     if len(args) < 2:
         await _reply_plain(update, usage)
@@ -2764,16 +2745,71 @@ async def game_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await log_admin_cmd(update, "game")
-    await _reply_plain(
-        update,
-        "✅ <b>Розыгрыш создан!</b>\n\n"
-        f"• Промокод: <code>{esc(result)}</code>\n"
+    text = (
+        "✅ <b>Промокод создан и уже активен!</b>\n\n"
+        f"• Код: <code>{esc(result)}</code>\n"
         f"• Карточек: <b>{amount}</b>\n"
-        f"• Анонс в канале: через <b>{PROMO_DELAY_MINUTES} мин.</b>\n"
-        f"• Канал: {esc(CHANNEL_TITLE)}\n"
-        f"• После анонса бот разошлёт уведомление по всем группам\n\n"
-        "Проверить статус: /promos"
+        "• Игроки вводят: <code>/promo {esc(result)}</code> в личке с ботом\n"
+        f"• Карточка уходит в группу, где игрок играл последним\n"
+        f"• В канале {esc(CHANNEL_TITLE)} код публикуешь ты сам — бот туда не пишет\n\n"
+        f"📣 Разослать рекламу по чатам, что в канале {esc(CHANNEL_TITLE)} есть промокод?"
     )
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Да, разослать", callback_data=f"promo_bc:{result}"),
+        InlineKeyboardButton("❌ Не рассылать", callback_data=f"promo_no:{result}"),
+    ]])
+    await update.message.reply_text(text, parse_mode=ParseMode.HTML,
+                                    reply_markup=keyboard)
+
+
+async def promo_broadcast_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кнопки под /game: рассылать рекламу по чатам или нет."""
+    query = update.callback_query
+    await query.answer()
+    if not is_admin(update):
+        return
+
+    data = str(query.data or "")
+    action, _, code = data.partition(":")
+    code = code.strip().upper()
+
+    promos = load_promos()
+    idx = promos.index[promos["code"] == code] if not promos.empty else []
+    if len(idx) == 0:
+        await query.edit_message_text("❌ Промокод не найден.")
+        return
+    i = idx[0]
+
+    if action == "promo_bc":
+        if str(promos.at[i, "broadcast_status"]).strip() == "done":
+            await query.edit_message_text(
+                f"ℹ️ По коду <code>{esc(code)}</code> рассылка уже была выполнена.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        promos.at[i, "broadcast_status"] = "pending"
+        promos.at[i, "broadcasted_at"] = ""
+        save_promos(promos)
+        await query.edit_message_text(
+            f"🚀 <b>Рассылка запущена!</b>\n\n"
+            f"Код: <code>{esc(code)}</code>\n"
+            f"Бот разошлёт рекламу по всем чатам и пришлёт отчёт.\n"
+            f"Не забудь опубликовать код в канале {esc(CHANNEL_TITLE)}.\n\n"
+            f"Следить: /promos",
+            parse_mode=ParseMode.HTML,
+        )
+        await _spawn(context.application,
+                     _process_pending_broadcasts(context.application))
+    else:
+        promos.at[i, "broadcast_status"] = "declined"
+        save_promos(promos)
+        await query.edit_message_text(
+            f"👍 Ок, без рассылки.\n\n"
+            f"Промокод <code>{esc(code)}</code> уже активен — игроки могут вводить "
+            f"<code>/promo {esc(code)}</code> в личке с ботом.\n"
+            f"Не забудь опубликовать код в канале {esc(CHANNEL_TITLE)}.",
+            parse_mode=ParseMode.HTML,
+        )
 
 
 async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE, code: str):
@@ -2810,10 +2846,8 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
                 f"Актуальные коды — в канале {CHANNEL_TITLE}"
             )
         elif reason == "pending":
-            at = pre.get("announce_at")
-            left_min = max(0, int(((at - _now()).total_seconds()) // 60)) if at else 0
             await update.message.reply_text(
-                f"⏳ Розыгрыш ещё не стартовал. Анонс примерно через {left_min} мин.\n"
+                "⏳ Этот розыгрыш ещё не активирован. Попробуй чуть позже.\n"
                 f"Следи за каналом {CHANNEL_TITLE}"
             )
         elif reason == "empty":
@@ -2852,10 +2886,8 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
                 f"Актуальные коды — в канале {CHANNEL_TITLE}"
             )
         elif reason == "pending":
-            at = result.get("announce_at")
-            left_min = max(0, int(((at - _now()).total_seconds()) // 60)) if at else 0
             await update.message.reply_text(
-                f"⏳ Розыгрыш ещё не стартовал. Анонс примерно через {left_min} мин.\n"
+                "⏳ Этот розыгрыш ещё не активирован. Попробуй чуть позже.\n"
                 f"Следи за каналом {CHANNEL_TITLE}"
             )
         elif reason == "empty":
@@ -2966,7 +2998,9 @@ async def spin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(
                 f"⏳ Рулетка уже крутилась в этой группе.\n"
                 f"Следующая прокрутка через {hours} ч. {minutes} мин.\n\n"
-                f"<i>1 прокрутка на всю группу раз в {SPIN_COOLDOWN_HOURS} часов.</i>",
+                f"<i>1 прокрутка на всю группу раз в {SPIN_COOLDOWN_HOURS} часов.</i>\n\n"
+                "🎁 А пока получи бонусы за друзей: /ref — за каждого приглашённого "
+                "даём 3 жука и сбрасываем кулдаун всей группе!",
                 parse_mode=ParseMode.HTML,
             )
             return
@@ -3009,8 +3043,9 @@ async def spin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "🎰 <b>Рулетка</b>\n\n"
             f"{user.mention_html()} крутит рулетку…\n"
             f"Выпало: <b>пусто</b> 😢 Шанс сброса был {chance}%.\n\n"
-            f"Следующая прокрутка группы через {SPIN_COOLDOWN_HOURS} ч.\n"
-            "А пока можно поймать жука: /bugs"
+            f"Следующая прокрутка группы через {SPIN_COOLDOWN_HOURS} ч.\n\n"
+            "🎁 Не хочешь ждать? /ref — за каждого друга даём 3 жука "
+            "и сбрасываем кулдаун всей группе. А ещё можно поймать жука: /bugs"
         )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
 
@@ -3207,7 +3242,7 @@ def main():
     if not BOT_TOKEN:
         print("❌ Не задан BOT_TOKEN (переменная окружения).")
         return
-    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.0...\n" + "=" * 40)
+    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.1...\n" + "=" * 40)
     init_csv_files()
     if not get_bug_list():
         download_and_extract_bugs()
@@ -3257,6 +3292,8 @@ def main():
 
     app.add_handler(CallbackQueryHandler(delete_callback,
                                          pattern="^(confirm_delete|cancel_delete)$"))
+    app.add_handler(CallbackQueryHandler(promo_broadcast_callback,
+                                         pattern="^promo_(bc|no):"))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_error_handler(on_error)
 
