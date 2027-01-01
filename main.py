@@ -1658,7 +1658,7 @@ def card_stats_text(bug_name, rarity, power, acorns=None) -> str:
              rarity_line(rarity),
              f"Мощь: ⚔️ <b>{fmt_power(power)}</b>"]
     if acorns is not None:
-        lines.append(f"🌰 Желудей при получении: <b>{int(acorns)}</b>")
+        lines.append(f"🌰 Желуди на счёт: <b>+{int(acorns)}</b>")
     return "\n".join(lines)
 
 
@@ -1666,11 +1666,12 @@ def _sbornik_hint() -> str:
     return "🃏 Управлять карточкой: <code>/sbornik</code> в личке с ботом"
 
 
-def card_issue_text(user_mention, bug_name, rarity, acorns, verb="поймал") -> str:
+def card_issue_text(user_mention, bug_name, rarity, power, acorns, verb="поймал") -> str:
     """Стандартное сообщение игроку в момент выдачи карточки."""
     return (
         f"🎉 {user_mention}, ты {verb} <b>{esc(bug_name)}</b>!\n"
-        f"{rarity_line(rarity)}\n\n"
+        f"{rarity_line(rarity)}\n"
+        f"Мощь: ⚔️ <b>{fmt_power(power)}</b>\n\n"
         f"Желуди +{int(acorns)}\n\n"
         f"{rarity_boost_line(rarity)}\n\n"
         "Он добавлен в твою коллекцию\n"
@@ -2499,7 +2500,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         msg = (
                             f"🎁 <b>Реферальная программа!</b>\n\n"
                             f"Пользователь {user.mention_html()} перешёл по ссылке.\n\n"
-                            f"{card_issue_text(mention_account(referrer_id, 'Пригласивший'), card_info['bug_name'], card_info['rarity'], card_info['acorns_awarded'], verb='получил')}\n\n"
+                            f"{card_issue_text(mention_account(referrer_id, 'Пригласивший'), card_info['bug_name'], card_info['rarity'], card_info['power'], card_info['acorns_awarded'], verb='получил')}\n\n"
                             f"{cooldown_note}"
                         )
                         await send_card_photo_or_text(context.bot, target_chat_id,
@@ -2897,7 +2898,7 @@ def format_card_details(card) -> str:
         f"<b>{esc(card.get('bug_name', ''))}</b>\n"
         f"{RARITY_EMOJI[r]} Редкость: <b>{r}</b> (очков: {RARITY_POINTS.get(r, 1)})\n"
         f"⚔️ Мощь: <b>{fmt_power(card.get('power', 1.0))}</b>\n"
-        f"💰 Цена: <b>{card_price(card)}</b> 🌰\n"
+        f"💰 Цена продажи: <b>{card_price(card)}</b> 🌰\n"
         f"📅 Получено: <b>{fmt_dt(card.get('obtained_at'))}</b>\n"
         f"🏟 Чат получения: <code>{fmt_id(card.get('obtained_chat_id'))}</code>\n"
         f"📜 Источник: {esc(SOURCE_LABELS.get(str(card.get('source', '')), str(card.get('source', ''))))}"
@@ -5659,7 +5660,7 @@ async def loot_claim_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     await query.answer("Карта твоя! 🎉")
     new_text = card_issue_text(user.mention_html(), bug_name,
-                               info['rarity'], info['acorns_awarded'])
+                               info['rarity'], info['power'], info['acorns_awarded'])
     updated = False
     empty_kb = InlineKeyboardMarkup([])
     try:
@@ -5886,7 +5887,7 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     caption = (
         "🎁 <b>Промокод активирован!</b>\n\n"
-        f"{card_issue_text(user.mention_html(), bug_name, rarity, info['acorns_awarded'], verb='получил')}\n\n"
+        f"{card_issue_text(user.mention_html(), bug_name, rarity, info['power'], info['acorns_awarded'], verb='получил')}\n\n"
         f"Промокод: <code>{esc(code)}</code> · осталось карточек: <b>{result['left']}</b>"
     )
 
