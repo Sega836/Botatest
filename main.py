@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ЖУК-БОТ  v3.3
+ЖУК-БОТ  v3.4
 =============
 Полная совместимость со старыми базами данных (Users.csv, Sulki.csv, ex.csv,
 analytics.csv, bugs_list.json, mapping.json). При первом запуске бот сам
@@ -30,17 +30,21 @@ analytics.csv, bugs_list.json, mapping.json). При первом запуске
    общие. Кулдаун можно сбросить за 100 желудей командой /reset.
 10) При выпадении карты: редкость, мощь 1–10 и желуди по редкости. У карты на /bugs
     есть кнопка «Забрать» — жука получает тот, кто первым нажал.
-11) /sbornik (в личке) — листы по алфавиту, до 10 карточек на лист. В карточке:
-    редкость, мощь, цена, дата получения и кнопки «Подарить», «Отправить в бой»,
-    «Выставить на аукцион», «Прокачать (+0.1 за 1 жёлудь)».
+11) /sbornik (в личке) — листы по алфавиту, до 10 карточек на лист. Карточка
+    открывается с фотографией жука: редкость, мощь, цена, дата получения и кнопки
+    «Подарить», «Отправить в бой», «Выставить на аукцион», «Прокачать».
+    Прокачка спрашивает количество желудей (1 жёлудь = +0.1 мощи).
 12) /auction (в личке) — покупка лота, своя цена, уведомление продавцу с
-    «Принять/Отклонить»; /pvp и кнопка «Отправить в бой» — поединки.
-13) Профиль (/profile): последние 10 выбитых жуков, счётчики редкостей, желуди.
-14) Если в группе не играли больше 4 дней, бот присылает «оброненную» карту с
+    «Принять/Отклонить». /pvp — поединок в группе.
+13) «Отправить в бой» ставит карточку в общую очередь боя без рассылок в группы.
+    Бой случается только когда другой игрок тоже поставит свою карточку в бой.
+14) Профиль (/profile): последние 10 выбитых жуков, счётчики редкостей, желуди.
+15) Если в группе не играли больше 4 дней, бот присылает «оброненную» карту с
     кнопкой «Забрать» (файл card_drops.csv, настройка LOOT_INACTIVITY_DAYS).
-15) Старые карточки из прежних баз: редкость «Обычный», мощь 1, по 1 желудю за
+16) Старые карточки из прежних баз: редкость «Обычный», мощь 1, по 1 желудю за
     карточку. Новые базы: accounts.csv, cards.csv, card_drops.csv, auctions.csv,
     auction_offers.csv, battles.csv.
+17) Для ADMIN_ID кулдаун /bugs — 10 секунд вместо 12 часов.
 
 УСТАНОВКА
 ---------
@@ -132,6 +136,7 @@ BATTLES_FILE = os.path.join(DATA_DIR, "battles.csv")        # вызовы на 
 REPORT_FILE = os.path.join(DATA_DIR, "full_analytics_report.txt")
 
 COOLDOWN_HOURS = 12                 # кулдаун /bugs (теперь общий для всех групп)
+ADMIN_COOLDOWN_SECONDS = 10         # кулдаун /bugs для админа
 SPIN_COOLDOWN_HOURS = 12            # /spin: 1 раз в 12 часов на группу
 SPIN_RESET_CHANCE = 0.15            # 15% шанс сбросить кулдаун всей группы
 COOLDOWN_RESET_COST = 100           # сброс кулдауна за желуди
@@ -413,9 +418,9 @@ def rarity_boost_line(last_rarity) -> str:
         if delta > 0:
             boosts.append(f"{RARITY_EMOJI[r]} {r} <b>+{delta:g}%</b>")
     if not boosts:
-        return "🍀 Шансы на следующую карточку: /shans"
-    return ("📈 В следующем ходе повышен шанс на редкость: " + ", ".join(boosts) +
-            "\n🍀 Полные шансы на редкости: /shans")
+        return "🍀 Полные шансы на редкости: /shans"
+    return ("📈 В следующем ходе повышен шанс на редкость: \n" + ", ".join(boosts) +
+            "\n\n🍀 Полные шансы на редкости: /shans")
 
 
 def rarity_line(rarity) -> str:
@@ -1658,7 +1663,19 @@ def card_stats_text(bug_name, rarity, power, acorns=None) -> str:
 
 
 def _sbornik_hint() -> str:
-    return "🃏 Управлять карточкой: /sbornik в личке с ботом"
+    return "🃏 Управлять карточкой: <code>/sbornik</code> в личке с ботом"
+
+
+def card_issue_text(user_mention, bug_name, rarity, acorns, verb="поймал") -> str:
+    """Стандартное сообщение игроку в момент выдачи карточки."""
+    return (
+        f"🎉 {user_mention}, ты {verb} <b>{esc(bug_name)}</b>!\n"
+        f"{rarity_line(rarity)}\n\n"
+        f"Желуди +{int(acorns)}\n\n"
+        f"{rarity_boost_line(rarity)}\n\n"
+        "Он добавлен в твою коллекцию\n"
+        f"{_sbornik_hint()}"
+    )
 
 
 async def send_card_photo_or_text(bot, chat_id, bug_name, caption, reply_markup=None):
@@ -1760,6 +1777,10 @@ async def send_claimable_card_drop(bot, chat_id, bug_name, rarity, power,
     return row
 
 
+def cooldown_seconds_for(user_id) -> int:
+    return ADMIN_COOLDOWN_SECONDS if int(user_id) == int(ADMIN_ID) else COOLDOWN_HOURS * 3600
+
+
 def cooldown_remaining(user_id):
     acc = get_account(user_id)
     if not acc:
@@ -1767,8 +1788,19 @@ def cooldown_remaining(user_id):
     last = parse_dt(acc.get("last_command_time"))
     if last is None:
         return timedelta(0)
-    rem = timedelta(hours=COOLDOWN_HOURS) - (_now() - last)
+    rem = timedelta(seconds=cooldown_seconds_for(user_id)) - (_now() - last)
     return rem if rem.total_seconds() > 0 else timedelta(0)
+
+
+def format_duration(rem: timedelta) -> str:
+    total = max(0, int(rem.total_seconds()))
+    if total < 60:
+        return f"{total} сек"
+    hours = total // 3600
+    minutes = (total % 3600) // 60
+    if total < 3600:
+        return f"{minutes} мин"
+    return f"{hours} ч {minutes} мин"
 
 
 def reset_cooldown_for_user(user_id):
@@ -2466,12 +2498,9 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     if card_info:
                         msg = (
                             f"🎁 <b>Реферальная программа!</b>\n\n"
-                            f"Пользователь {user.mention_html()} перешёл по ссылке.\n"
-                            f"Пригласивший <a href='tg://user?id={referrer_id}'>"
-                            f"{esc(ref_username or referrer_id)}</a> получает карточку:\n\n"
-                            f"{card_stats_text(card_info['bug_name'], card_info['rarity'], card_info['power'], card_info['acorns_awarded'])}\n\n"
-                            f"{rarity_boost_line(card_info['rarity'])}\n\n"
-                            f"{cooldown_note}\n{_sbornik_hint()}"
+                            f"Пользователь {user.mention_html()} перешёл по ссылке.\n\n"
+                            f"{card_issue_text(mention_account(referrer_id, 'Пригласивший'), card_info['bug_name'], card_info['rarity'], card_info['acorns_awarded'], verb='получил')}\n\n"
+                            f"{cooldown_note}"
                         )
                         await send_card_photo_or_text(context.bot, target_chat_id,
                                                       card_info["bug_name"], msg)
@@ -2525,10 +2554,8 @@ async def bugs_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     remaining = cooldown_remaining(user_id)
     if remaining.total_seconds() > 0:
-        hours = int(remaining.total_seconds() // 3600)
-        minutes = int((remaining.total_seconds() % 3600) // 60)
         await update.message.reply_text(
-            f"⏳ Кулдаун! Следующий жук через {hours} ч. {minutes} мин.\n"
+            f"⏳ Кулдаун! Следующий жук через {format_duration(remaining)}.\n"
             f"Кулдаун общий для всех групп.\n\n"
             f"🎁 /ref — за приглашённого друга даём 1 жука.\n"
             f"🌰 Сбросить кулдаун за {COOLDOWN_RESET_COST} желудей: /reset\n"
@@ -2720,7 +2747,7 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     text += (
         "\n<i>Показаны только последние 10 выбитых жуков.</i>\n"
-        "🃏 Управлять карточками: /sbornik в личке с ботом\n"
+        "🃏 Управлять карточками: <code>/sbornik</code> в личке с ботом\n"
         "🍀 Шансы на следующую карточку: /shans"
     )
     await update.message.reply_text(text, parse_mode=ParseMode.HTML)
@@ -2816,6 +2843,21 @@ def active_auction_for_card(card_id):
     m = auctions[(auctions["card_id"] == int(card_id)) &
                  (auctions["status"] == "active")]
     return None if m.empty else m.iloc[0].to_dict()
+
+
+def waiting_battle_for_card(card_id):
+    battles = load_battles()
+    if battles.empty:
+        return None
+    cid = int(card_id)
+    m = battles[(battles["status"] == "waiting") &
+                ((battles["challenger_card_id"] == cid) |
+                 (battles["opponent_card_id"] == cid))]
+    return None if m.empty else m.iloc[0].to_dict()
+
+
+def card_in_battle_queue(card_id) -> bool:
+    return waiting_battle_for_card(card_id) is not None
 
 
 def find_account_by_username(username):
@@ -2946,16 +2988,22 @@ def build_card_view(user_id, card_id):
         return None
     text = format_card_details(card)
     auction = active_auction_for_card(card_id)
+    waiting = waiting_battle_for_card(card_id)
     if auction:
         keyboard = [[InlineKeyboardButton(
             "❌ Снять с аукциона", callback_data=f"auction_cancel:{int(auction['auction_id'])}")],
+            [InlineKeyboardButton("⬅️ К листам", callback_data="sbornik_menu")]]
+    elif waiting:
+        text += "\n\n⚔️ <b>Карточка ждёт соперника в бою</b>"
+        keyboard = [[InlineKeyboardButton(
+            "❌ Снять с боя", callback_data=f"battle_cancel:{int(waiting['battle_id'])}")],
             [InlineKeyboardButton("⬅️ К листам", callback_data="sbornik_menu")]]
     else:
         keyboard = [
             [InlineKeyboardButton("🎁 Подарить", callback_data=f"card_gift:{int(card_id)}"),
              InlineKeyboardButton("⚔️ Отправить в бой", callback_data=f"card_battle:{int(card_id)}")],
             [InlineKeyboardButton("💰 Выставить на аукцион", callback_data=f"card_auction:{int(card_id)}"),
-             InlineKeyboardButton("🔥 Прокачать (+0.1 за 1 🌰)", callback_data=f"card_upgrade:{int(card_id)}")],
+             InlineKeyboardButton("🔥 Прокачать", callback_data=f"card_upgrade:{int(card_id)}")],
             [InlineKeyboardButton("⬅️ К листам", callback_data="sbornik_menu")],
         ]
     return text, InlineKeyboardMarkup(keyboard)
@@ -2999,6 +3047,17 @@ def available_cards_for_user(user_id):
         )
         if active_cards:
             cards = cards[~cards["card_id"].astype(int).isin(active_cards)]
+    battles = load_battles()
+    if not battles.empty:
+        waiting = battles[battles["status"] == "waiting"]
+        waiting_ids = set()
+        for col in ("challenger_card_id", "opponent_card_id"):
+            if col in waiting.columns:
+                waiting_ids.update(
+                    pd.to_numeric(waiting[col], errors="coerce").dropna().astype(int).tolist()
+                )
+        if waiting_ids:
+            cards = cards[~cards["card_id"].astype(int).isin(waiting_ids)]
     return cards
 
 
@@ -3187,6 +3246,14 @@ async def _edit_or_send_query(query, context, text, keyboard=None):
         return True
     except Exception:
         pass
+    # Сообщение может быть фотографией карточки — тогда правим подпись, не теряя фото.
+    try:
+        caption = text if len(text) <= 1024 else balance_html(text[:1024])
+        await query.edit_message_caption(caption=caption, parse_mode=ParseMode.HTML,
+                                         reply_markup=keyboard)
+        return True
+    except Exception:
+        pass
     try:
         await context.bot.send_message(chat_id=query.message.chat.id, text=text,
                                        parse_mode=ParseMode.HTML,
@@ -3213,12 +3280,27 @@ async def sbornik_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 
+async def _send_sbornik_nav(query, context, text, kb):
+    """Навигация по сборнику. Если нажали кнопку под фото карточки —
+    отправляем новый текстовый лист, чтобы не превращать фото в меню."""
+    if getattr(query.message, "photo", None):
+        try:
+            await context.bot.send_message(chat_id=query.message.chat.id, text=text,
+                                           parse_mode=ParseMode.HTML,
+                                           reply_markup=kb,
+                                           disable_web_page_preview=True)
+            return
+        except Exception:
+            pass
+    await _edit_or_send_query(query, context, text, kb)
+
+
 async def sbornik_menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     _pending_clear(context)
     text, kb = build_sbornik_menu(update.effective_user.id)
-    await _edit_or_send_query(query, context, text, kb)
+    await _send_sbornik_nav(query, context, text, kb)
 
 
 async def sbornik_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3230,7 +3312,7 @@ async def sbornik_page_callback(update: Update, context: ContextTypes.DEFAULT_TY
     except Exception:
         page = 0
     text, kb = build_sbornik_page(update.effective_user.id, page)
-    await _edit_or_send_query(query, context, text, kb)
+    await _send_sbornik_nav(query, context, text, kb)
 
 
 async def sbornik_card_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3246,7 +3328,11 @@ async def sbornik_card_callback(update: Update, context: ContextTypes.DEFAULT_TY
         await query.answer("Карточка не найдена или не принадлежит тебе", show_alert=True)
         return
     text, kb = view
-    await _edit_or_send_query(query, context, text, kb)
+    card = get_card_by_id(card_id)
+    # Карточка открывается отдельным сообщением с фотографией жука.
+    await send_card_photo_or_text(context.bot, update.effective_user.id,
+                                  card.get("bug_name") if card else "",
+                                  text, reply_markup=kb)
 
 
 async def sbornik_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3270,6 +3356,9 @@ async def card_gift_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
     if active_auction_for_card(card_id):
         await query.answer("Сначала сними карточку с аукциона", show_alert=True)
+        return
+    if card_in_battle_queue(card_id):
+        await query.answer("Карточка уже поставлена в бой", show_alert=True)
         return
     _pending_set(context, "gift", card_id=int(card_id))
     text = (f"🎁 <b>Подарить карточку</b>\n\n{format_card_details(card)}\n\n"
@@ -3301,6 +3390,9 @@ async def card_auction_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
     if active_auction_for_card(card_id):
         await query.answer("Карточка уже на аукционе", show_alert=True)
+        return
+    if card_in_battle_queue(card_id):
+        await query.answer("Карточка уже поставлена в бой", show_alert=True)
         return
     _pending_set(context, "list_auction", card_id=int(card_id))
     text = (f"💰 <b>Выставить на аукцион</b>\n\n{format_card_details(card)}\n\n"
@@ -3334,26 +3426,34 @@ async def card_upgrade_callback(update: Update, context: ContextTypes.DEFAULT_TY
     if active_auction_for_card(card_id):
         await query.answer("Сначала сними карточку с аукциона", show_alert=True)
         return
-    if not spend_acorns(user.id, UPGRADE_COST):
-        acc = get_account(user.id)
-        balance = int(acc.get("acorns", 0)) if acc else 0
-        await query.answer(f"Недостаточно желудей. Нужно {UPGRADE_COST} 🌰, у тебя {balance}",
-                           show_alert=True)
+    if card_in_battle_queue(card_id):
+        await query.answer("Карточка уже ждёт боя", show_alert=True)
         return
-    cards = load_cards()
-    i = get_card_index(cards, card_id)
-    if i is None:
-        await query.answer("Карточка не найдена", show_alert=True)
+    acc = get_account(user.id)
+    balance = int(acc.get("acorns", 0)) if acc else 0
+    _pending_set(context, "upgrade", card_id=int(card_id))
+    sent = None
+    text = (
+        "🔥 <b>Прокачка карточки</b>\n\n"
+        f"{format_card_details(card)}\n\n"
+        f"Сколько желудей потратить? 1 желудь = <b>+0.1</b> мощи.\n"
+        f"У тебя: <b>{balance}</b> 🌰\n\n"
+        "Отправь целое число больше 0. Для отмены: /cancel или кнопка ниже."
+    )
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton(
+        "❌ Отмена", callback_data="sbornik_cancel")]])
+    try:
+        sent = await context.bot.send_message(chat_id=user.id, text=text,
+                                              parse_mode=ParseMode.HTML,
+                                              reply_markup=kb)
+        if sent is not None:
+            _pending_set(context, "upgrade", card_id=int(card_id),
+                         prompt_message_id=getattr(sent, "message_id", None))
+    except Exception:
+        _pending_clear(context)
+        await query.answer("Не удалось отправить сообщение", show_alert=True)
         return
-    old_power = float(cards.at[i, "power"])
-    new_power = round(old_power + 0.1, 1)
-    cards.at[i, "power"] = new_power
-    save_cards(cards)
-    await query.answer(f"Мощь увеличена: {fmt_power(old_power)} → {fmt_power(new_power)}")
-    view = build_card_view(user.id, card_id)
-    if view:
-        text, kb = view
-        await _edit_or_send_query(query, context, text, kb)
+    await query.answer("Введи количество желудей")
 
 
 async def reset_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3389,6 +3489,11 @@ async def cancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def card_battle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Кладёт карточку в очередь боя. Никаких рассылок по группам нет.
+
+    Бой случается только когда другой игрок тоже нажмёт «Отправить в бой»
+    у своей карточки — тогда карты автоматически сражаются.
+    """
     query = update.callback_query
     user = update.effective_user
     try:
@@ -3403,74 +3508,128 @@ async def card_battle_callback(update: Update, context: ContextTypes.DEFAULT_TYP
     if active_auction_for_card(card_id):
         await query.answer("Сначала сними карточку с аукциона", show_alert=True)
         return
-    candidates = candidate_group_chats(user.id, card.get("obtained_chat_id"))
-    if not candidates:
-        await query.answer("Нет группы, где можно устроить бой. Сначала сыграй /bugs в группе.",
-                           show_alert=True)
+    if card_in_battle_queue(card_id):
+        await query.answer("Эта карточка уже ждёт боя", show_alert=True)
         return
 
     battles = load_battles()
-    battle_id = next_id(battles, "battle_id")
-    text = (
-        "⚔️ <b>Вызов на бой!</b>\n\n"
-        f"{mention_account(user.id, 'Игрок')} отправляет в бой карту:\n\n"
-        f"{format_card_details(card)}\n\n"
-        "Нажми «Принять бой» — бот возьмёт случайную карту из твоей коллекции.\n"
-        "Сила карты = мощь × очки редкости. Победитель забирает обе карточки!"
-    )
-    kb = InlineKeyboardMarkup([[
-        InlineKeyboardButton("⚔️ Принять бой", callback_data=f"battle_accept:{battle_id}")
-    ]])
-    new_row = {
-        "battle_id": int(battle_id),
-        "mode": "card",
-        "chat_id": 0,
-        "message_id": 0,
-        "challenger_id": int(user.id),
-        "challenger_card_id": int(card_id),
-        "opponent_id": "",
-        "opponent_card_id": "",
-        "status": "active",
-        "created_at": _now_iso(),
-        "resolved_at": "",
-        "winner_id": "",
-    }
-    battles = pd.concat([battles, pd.DataFrame([new_row])], ignore_index=True)
-    save_battles(battles)
-    sent = None
-    sent_chat = None
-    for cid in candidates:
-        try:
-            sent = await context.bot.send_message(chat_id=cid, text=text,
-                                                  parse_mode=ParseMode.HTML,
-                                                  reply_markup=kb,
-                                                  disable_web_page_preview=True)
-            sent_chat = cid
+    opponent_row = None
+    opponent_index = None
+    opponent_card = None
+    opponent_id = None
+    waiting_rows = (battles[(battles["mode"] == "card") &
+                            (battles["status"] == "waiting")]
+                    if not battles.empty else battles)
+    if not waiting_rows.empty:
+        for idx, row in waiting_rows.sort_values(["created_at", "battle_id"]).iterrows():
+            ch_id = _num(row.get("challenger_id"), None)
+            ch_card_id = _num(row.get("challenger_card_id"), None)
+            if ch_id is None or ch_card_id is None:
+                continue
+            if int(ch_id) == int(user.id):
+                continue
+            ch_card = get_card_by_id(ch_card_id)
+            if (not ch_card or
+                    int(ch_card.get("user_id", 0)) != int(ch_id) or
+                    active_auction_for_card(ch_card_id)):
+                battles.at[idx, "status"] = "cancelled"
+                battles.at[idx, "resolved_at"] = _now_iso()
+                continue
+            opponent_row = row
+            opponent_index = idx
+            opponent_card = ch_card
+            opponent_id = int(ch_id)
             break
-        except Exception as e:
-            logger.warning("Не удалось отправить вызов в %s: %s", cid, e)
-    if sent is None:
-        battles = load_battles()
-        bi = get_battle_index(battles, battle_id)
-        if bi is not None:
-            battles.at[bi, "status"] = "cancelled"
+
+    if opponent_row is None:
+        if not battles.empty:
             save_battles(battles)
-        await query.answer("Не удалось отправить вызов в группу", show_alert=True)
-        return
-    battles = load_battles()
-    bi = get_battle_index(battles, battle_id)
-    if bi is not None:
-        battles.at[bi, "chat_id"] = int(sent_chat)
-        battles.at[bi, "message_id"] = int(getattr(sent, "message_id", 0) or 0)
+        battle_id = next_id(battles, "battle_id")
+        new_row = {
+            "battle_id": int(battle_id),
+            "mode": "card",
+            "chat_id": 0,
+            "message_id": 0,
+            "challenger_id": int(user.id),
+            "challenger_card_id": int(card_id),
+            "opponent_id": "",
+            "opponent_card_id": "",
+            "status": "waiting",
+            "created_at": _now_iso(),
+            "resolved_at": "",
+            "winner_id": "",
+        }
+        battles = pd.concat([battles, pd.DataFrame([new_row])], ignore_index=True)
         save_battles(battles)
-    await query.answer("Вызов отправлен в чат")
-    try:
-        await context.bot.send_message(
-            chat_id=user.id,
-            text="⚔️ Вызов на бой отправлен в чат. Ждём противника!",
-        )
-    except Exception:
-        pass
+        await query.answer("Карточка поставлена в бой. Ждём соперника.")
+        try:
+            await context.bot.send_message(
+                chat_id=user.id,
+                text=(f"⚔️ Карточка <b>{esc(card.get('bug_name'))}</b> поставлена в бой.\n"
+                      "Бой начнётся автоматически, когда другой игрок тоже поставит "
+                      "свою карточку в бой через /sbornik.\n"
+                      "Снять карточку с боя можно в /sbornik."),
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        return
+
+    # Автоматический бой между двумя поставленными карточками
+    first_score = card_score(opponent_card)
+    second_score = card_score(card)
+    winner_id = None
+    if abs(first_score - second_score) < 1e-9:
+        result_line = "🤝 <b>Ничья!</b> Карточки остаются у своих владельцев."
+    elif first_score > second_score:
+        winner_id = int(opponent_id)
+        cards_all = load_cards()
+        li = get_card_index(cards_all, card_id)
+        if li is not None:
+            cards_all.at[li, "user_id"] = int(winner_id)
+            save_cards(cards_all)
+        result_line = (f"🏆 Победитель: {mention_account(winner_id, 'Игрок')} — "
+                       "забирает обе карточки!")
+    else:
+        winner_id = int(user.id)
+        cards_all = load_cards()
+        li = get_card_index(cards_all, int(opponent_card["card_id"]))
+        if li is not None:
+            cards_all.at[li, "user_id"] = int(winner_id)
+            save_cards(cards_all)
+        result_line = (f"🏆 Победитель: {mention_account(winner_id, 'Игрок')} — "
+                       "забирает обе карточки!")
+
+    battles.at[opponent_index, "opponent_id"] = int(user.id)
+    battles.at[opponent_index, "opponent_card_id"] = int(card_id)
+    battles.at[opponent_index, "status"] = "resolved"
+    battles.at[opponent_index, "winner_id"] = pd.NA if winner_id is None else int(winner_id)
+    battles.at[opponent_index, "resolved_at"] = _now_iso()
+    save_battles(battles)
+    if winner_id is not None:
+        log_event(winner_id, 0, "battle",
+                  f"{opponent_card['bug_name']} vs {card['bug_name']}")
+
+    def card_line(card_data, uid):
+        r = normalize_rarity(card_data.get("rarity")) or "Нищий"
+        return (f"{mention_account(uid, 'Игрок')}: "
+                f"<b>{esc(card_data.get('bug_name'))}</b> — "
+                f"{RARITY_EMOJI[r]} {r}, мощь {fmt_power(card_data.get('power', 1.0))}, "
+                f"сила <b>{card_score(card_data):g}</b>")
+
+    result_text = (
+        "⚔️ <b>Бой завершён!</b>\n\n"
+        f"{card_line(opponent_card, opponent_id)}\nvs\n"
+        f"{card_line(card, int(user.id))}\n\n"
+        f"{result_line}"
+    )
+    await query.answer("Бой проведён!")
+    for uid in {int(user.id), int(opponent_id)}:
+        try:
+            await context.bot.send_message(chat_id=uid, text=result_text,
+                                           parse_mode=ParseMode.HTML)
+        except Exception:
+            pass
 
 
 async def pvp_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -3640,6 +3799,37 @@ async def battle_accept_callback(update: Update, context: ContextTypes.DEFAULT_T
     await _edit_or_send_query(query, context, result_text, InlineKeyboardMarkup([]))
 
 
+async def battle_cancel_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user = update.effective_user
+    try:
+        battle_id = int(str(query.data).split(":", 1)[1])
+    except Exception:
+        await query.answer()
+        return
+    battles = load_battles()
+    bi = get_battle_index(battles, battle_id)
+    if bi is None:
+        await query.answer("Бой не найден", show_alert=True)
+        return
+    if str(battles.at[bi, "status"]).strip() != "waiting":
+        await query.answer("Эта карточка уже не ждёт боя", show_alert=True)
+        return
+    if _num(battles.at[bi, "challenger_id"], None) != int(user.id):
+        await query.answer("Это не твоя карточка", show_alert=True)
+        return
+    card_id = _num(battles.at[bi, "challenger_card_id"], None)
+    battles.at[bi, "status"] = "cancelled"
+    battles.at[bi, "resolved_at"] = _now_iso()
+    save_battles(battles)
+    await query.answer("Карточка снята с боя")
+    if card_id is not None:
+        view = build_card_view(user.id, card_id)
+        if view:
+            text, kb = view
+            await _edit_or_send_query(query, context, text, kb)
+
+
 def resolve_user_reference(text_value):
     s = str(text_value or "").strip()
     if not s:
@@ -3665,6 +3855,8 @@ def create_auction_listing(card_id, seller_id, price):
         return {"ok": False, "error": "Это не твоя карточка."}
     if active_auction_for_card(card_id):
         return {"ok": False, "error": "Карточка уже на аукционе."}
+    if card_in_battle_queue(card_id):
+        return {"ok": False, "error": "Карточка уже поставлена в бой."}
     price = int(price)
     if price <= 0:
         return {"ok": False, "error": "Цена должна быть больше 0."}
@@ -3981,6 +4173,79 @@ async def pending_text_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     text_value = (update.message.text or "").strip()
     action = pending.get("action")
 
+    if action == "upgrade":
+        card_id = _num(pending.get("card_id"), None)
+        if card_id is None:
+            _pending_clear(context)
+            return
+        try:
+            amount = int(text_value.replace(" ", ""))
+        except Exception:
+            await update.message.reply_text(
+                "❌ Введи целое число желудей больше 0 или /cancel.")
+            return
+        if amount <= 0:
+            await update.message.reply_text(
+                "❌ Количество желудей должно быть больше 0 или /cancel.")
+            return
+        card = get_card_by_id(card_id)
+        if not card or int(card.get("user_id", 0)) != int(user.id):
+            _pending_clear(context)
+            await update.message.reply_text("❌ Карточка уже не у тебя.")
+            return
+        if active_auction_for_card(card_id):
+            _pending_clear(context)
+            await update.message.reply_text("❌ Карточка на аукционе, сначала сними её.")
+            return
+        if card_in_battle_queue(card_id):
+            _pending_clear(context)
+            await update.message.reply_text("❌ Карточка уже ждёт боя.")
+            return
+        acc = get_account(user.id)
+        balance = int(acc.get("acorns", 0)) if acc else 0
+        if balance < amount:
+            await update.message.reply_text(
+                f"🌰 Недостаточно желудей: нужно {amount}, у тебя {balance}.\n"
+                "Введи другое число или /cancel.")
+            return
+        if not spend_acorns(user.id, amount):
+            await update.message.reply_text("❌ Не удалось списать желуди. Попробуй позже.")
+            return
+        cards = load_cards()
+        ci = get_card_index(cards, card_id)
+        if ci is None:
+            _pending_clear(context)
+            await update.message.reply_text("❌ Карточка не найдена.")
+            return
+        old_power = float(cards.at[ci, "power"])
+        new_power = round(old_power + amount * 0.1, 1)
+        cards.at[ci, "power"] = new_power
+        save_cards(cards)
+        prompt_message_id = pending.get("prompt_message_id")
+        _pending_clear(context)
+        if prompt_message_id:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=user.id, message_id=int(prompt_message_id),
+                    text=f"✅ Прокачка завершена: {fmt_power(old_power)} → {fmt_power(new_power)}"
+                )
+            except Exception:
+                pass
+        acc = get_account(user.id)
+        rest = int(acc.get("acorns", 0)) if acc else 0
+        await update.message.reply_text(
+            f"✅ <b>Мощь увеличена!</b>\n"
+            f"⚔️ {fmt_power(old_power)} → <b>{fmt_power(new_power)}</b>\n"
+            f"🌰 Списано: <b>{amount}</b> · осталось: <b>{rest}</b>",
+            parse_mode=ParseMode.HTML,
+        )
+        view = build_card_view(user.id, card_id)
+        if view:
+            vtext, vkb = view
+            await send_card_photo_or_text(context.bot, user.id, card.get("bug_name"),
+                                          vtext, reply_markup=vkb)
+        return
+
     if action == "gift":
         card_id = _num(pending.get("card_id"), None)
         if card_id is None:
@@ -4004,6 +4269,10 @@ async def pending_text_handler(update: Update, context: ContextTypes.DEFAULT_TYP
         if active_auction_for_card(card_id):
             _pending_clear(context)
             await update.message.reply_text("❌ Карточка на аукционе, сначала сними её.")
+            return
+        if card_in_battle_queue(card_id):
+            _pending_clear(context)
+            await update.message.reply_text("❌ Карточка уже поставлена в бой, сначала сними её с боя.")
             return
         update_card_owner(card_id, target_id)
         _pending_clear(context)
@@ -5389,13 +5658,8 @@ async def loot_claim_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     save_card_drops(drops)
 
     await query.answer("Карта твоя! 🎉")
-    new_text = (
-        f"🎁 Карту забрал {user.mention_html()}!\n\n"
-        f"{card_stats_text(bug_name, info['rarity'], info['power'], info['acorns_awarded'])}\n\n"
-        f"{rarity_boost_line(info['rarity'])}\n\n"
-        "Жук добавлен в коллекцию.\n"
-        f"{_sbornik_hint()}"
-    )
+    new_text = card_issue_text(user.mention_html(), bug_name,
+                               info['rarity'], info['acorns_awarded'])
     updated = False
     empty_kb = InlineKeyboardMarkup([])
     try:
@@ -5622,11 +5886,8 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     caption = (
         "🎁 <b>Промокод активирован!</b>\n\n"
-        f"{user.mention_html()} получает карточку:\n"
-        f"{card_stats_text(bug_name, rarity, info['power'], info['acorns_awarded'])}\n\n"
-        f"{rarity_boost_line(rarity)}\n\n"
-        f"Промокод: <code>{esc(code)}</code> · осталось карточек: <b>{result['left']}</b>\n"
-        f"{_sbornik_hint()}"
+        f"{card_issue_text(user.mention_html(), bug_name, rarity, info['acorns_awarded'], verb='получил')}\n\n"
+        f"Промокод: <code>{esc(code)}</code> · осталось карточек: <b>{result['left']}</b>"
     )
 
     sent_to_group = False
@@ -5981,7 +6242,7 @@ def main():
     if not BOT_TOKEN:
         print("❌ Не задан BOT_TOKEN (переменная окружения).")
         return
-    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.3...\n" + "=" * 40)
+    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.4...\n" + "=" * 40)
     init_csv_files()
     if not get_bug_list():
         download_and_extract_bugs()
@@ -6073,6 +6334,8 @@ def main():
                                          pattern="^offer_(accept|decline):"))
     app.add_handler(CallbackQueryHandler(battle_accept_callback,
                                          pattern="^battle_accept:"))
+    app.add_handler(CallbackQueryHandler(battle_cancel_callback,
+                                         pattern="^battle_cancel:"))
     app.add_handler(CallbackQueryHandler(button_callback))
     app.add_error_handler(on_error)
 
