@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ЖУК-БОТ  v3.4
+ЖУК-БОТ  v3.5
 =============
 Полная совместимость со старыми базами данных (Users.csv, Sulki.csv, ex.csv,
 analytics.csv, bugs_list.json, mapping.json). При первом запуске бот сам
@@ -31,11 +31,13 @@ analytics.csv, bugs_list.json, mapping.json). При первом запуске
 10) При выпадении карты: редкость, мощь 1–10 и желуди по редкости. У карты на /bugs
     есть кнопка «Забрать» — жука получает тот, кто первым нажал.
 11) /sbornik (в личке) — листы по алфавиту, до 10 карточек на лист. Карточка
-    открывается с фотографией жука: редкость, мощь, цена, дата получения и кнопки
+    открывается с фотографией жука: редкость, мощь, дата получения и кнопки
     «Подарить», «Отправить в бой», «Выставить на аукцион», «Прокачать».
     Прокачка спрашивает количество желудей (1 жёлудь = +0.1 мощи).
+    Цена карточки в желудях нигде не показывается.
 12) /auction (в личке) — покупка лота, своя цена, уведомление продавцу с
-    «Принять/Отклонить». /pvp — поединок в группе.
+    «Принять/Отклонить». /pvp — поединок в группе. Лоты без продажи старше
+    3 дней автоматически снимаются, карточка возвращается владельцу.
 13) «Отправить в бой» ставит карточку в общую очередь боя без рассылок в группы.
     Бой случается только когда другой игрок тоже поставит свою карточку в бой.
 14) Профиль (/profile): последние 10 выбитых жуков, счётчики редкостей, желуди.
@@ -45,6 +47,7 @@ analytics.csv, bugs_list.json, mapping.json). При первом запуске
     карточку. Новые базы: accounts.csv, cards.csv, card_drops.csv, auctions.csv,
     auction_offers.csv, battles.csv.
 17) Для ADMIN_ID кулдаун /bugs — 10 секунд вместо 12 часов.
+18) Если желуди удвоены за вторую группу, в сообщении о карточке пишется причина.
 
 УСТАНОВКА
 ---------
@@ -62,6 +65,7 @@ import math
 import html
 import random
 import asyncio
+import time
 import logging
 import zipfile
 import urllib.parse
@@ -140,6 +144,7 @@ ADMIN_COOLDOWN_SECONDS = 10         # кулдаун /bugs для админа
 SPIN_COOLDOWN_HOURS = 12            # /spin: 1 раз в 12 часов на группу
 SPIN_RESET_CHANCE = 0.15            # 15% шанс сбросить кулдаун всей группы
 COOLDOWN_RESET_COST = 100           # сброс кулдауна за желуди
+AUCTION_TTL_DAYS = 3                # не проданный лот снимается с аукциона
 UPGRADE_COST = 1                    # прокачка мощи +0.1 за 1 жёлудь
 
 # --- редкости жуков ---
@@ -848,6 +853,10 @@ def init_csv_files():
     _migrate_accounts_and_cards()
     _migrate_old_loot_to_card_drops()
     _migrate_promos()
+    try:
+        expire_old_auctions()
+    except Exception as e:
+        logger.warning("Не удалось проверить сроки аукционов: %s", e)
 
 
 def _migrate_user_rarities():
@@ -1666,13 +1675,18 @@ def _sbornik_hint() -> str:
     return "🃏 Управлять карточкой: <code>/sbornik</code> в личке с ботом"
 
 
-def card_issue_text(user_mention, bug_name, rarity, power, acorns, verb="поймал") -> str:
+def card_issue_text(user_mention, bug_name, rarity, power, acorns, verb="поймал",
+                    multiplier=1) -> str:
     """Стандартное сообщение игроку в момент выдачи карточки."""
+    acorns_line = f"Желуди +{int(acorns)}"
+    if int(multiplier or 1) > 1:
+        acorns_line += ("\n🍀 Желуди удвоены (×2), потому что ты состоишь "
+                        "в другой группе, где есть бот.")
     return (
         f"🎉 {user_mention}, ты {verb} <b>{esc(bug_name)}</b>!\n"
         f"{rarity_line(rarity)}\n"
         f"Мощь: ⚔️ <b>{fmt_power(power)}</b>\n\n"
-        f"Желуди +{int(acorns)}\n\n"
+        f"{acorns_line}\n\n"
         f"{rarity_boost_line(rarity)}\n\n"
         "Он добавлен в твою коллекцию\n"
         f"{_sbornik_hint()}"
@@ -2500,7 +2514,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
                         msg = (
                             f"🎁 <b>Реферальная программа!</b>\n\n"
                             f"Пользователь {user.mention_html()} перешёл по ссылке.\n\n"
-                            f"{card_issue_text(mention_account(referrer_id, 'Пригласивший'), card_info['bug_name'], card_info['rarity'], card_info['power'], card_info['acorns_awarded'], verb='получил')}\n\n"
+                            f"{card_issue_text(mention_account(referrer_id, 'Пригласивший'), card_info['bug_name'], card_info['rarity'], card_info['power'], card_info['acorns_awarded'], verb='получил', multiplier=card_info.get('acorns_multiplier', 1))}\n\n"
                             f"{cooldown_note}"
                         )
                         await send_card_photo_or_text(context.bot, target_chat_id,
@@ -2837,7 +2851,53 @@ def update_card_owner(card_id, new_owner_id):
     return True
 
 
+def expire_old_auctions():
+    """Снимает активные лоты старше AUCTION_TTL_DAYS и возвращает карточки владельцам."""
+    auctions = load_auctions()
+    if auctions.empty:
+        return 0
+    cutoff = _now() - timedelta(days=AUCTION_TTL_DAYS)
+    expired = []
+    for idx, row in auctions[auctions["status"] == "active"].iterrows():
+        created = parse_dt(row.get("created_at"))
+        if created is not None and created <= cutoff:
+            expired.append(idx)
+    if not expired:
+        return 0
+
+    cards = load_cards()
+    cards_changed = False
+    offers = load_offers()
+    offers_changed = False
+    now_iso = _now_iso()
+    for idx in expired:
+        seller_id = _num(auctions.at[idx, "seller_id"], None)
+        card_id = _num(auctions.at[idx, "card_id"], None)
+        if card_id is not None and seller_id is not None:
+            ci = get_card_index(cards, card_id)
+            if ci is not None and int(cards.at[ci, "user_id"]) != int(seller_id):
+                cards.at[ci, "user_id"] = int(seller_id)
+                cards_changed = True
+        auctions.at[idx, "status"] = "expired"
+        auctions.at[idx, "buyer_id"] = pd.NA
+        if not offers.empty:
+            mask = ((offers["auction_id"] == int(auctions.at[idx, "auction_id"])) &
+                    (offers["status"] == "pending"))
+            if mask.any():
+                offers.loc[mask, "status"] = "declined"
+                offers.loc[mask, "responded_at"] = now_iso
+                offers_changed = True
+
+    save_auctions(auctions)
+    if cards_changed:
+        save_cards(cards)
+    if offers_changed:
+        save_offers(offers)
+    return len(expired)
+
+
 def active_auction_for_card(card_id):
+    expire_old_auctions()
     auctions = load_auctions()
     if auctions.empty:
         return None
@@ -2898,14 +2958,13 @@ def format_card_details(card) -> str:
         f"<b>{esc(card.get('bug_name', ''))}</b>\n"
         f"{RARITY_EMOJI[r]} Редкость: <b>{r}</b> (очков: {RARITY_POINTS.get(r, 1)})\n"
         f"⚔️ Мощь: <b>{fmt_power(card.get('power', 1.0))}</b>\n"
-        f"💰 Цена продажи: <b>{card_price(card)}</b> 🌰\n"
         f"📅 Получено: <b>{fmt_dt(card.get('obtained_at'))}</b>\n"
         f"🏟 Чат получения: <code>{fmt_id(card.get('obtained_chat_id'))}</code>\n"
         f"📜 Источник: {esc(SOURCE_LABELS.get(str(card.get('source', '')), str(card.get('source', ''))))}"
     )
     auction = active_auction_for_card(card.get("card_id"))
     if auction:
-        text += f"\n\n🏷 <b>На аукционе</b> за <b>{int(auction.get('price', 0))}</b> 🌰"
+        text += "\n\n🏷 <b>На аукционе</b>"
     return text
 
 
@@ -2974,7 +3033,7 @@ def build_sbornik_page(user_id, page: int):
         r = normalize_rarity(card.get("rarity")) or "Нищий"
         name = str(card.get("bug_name", ""))
         short = name if len(name) <= 20 else name[:19] + "…"
-        label = f"{short} · {RARITY_EMOJI[r]} {r} · {card_price(card)} 🌰"
+        label = f"{short} · {RARITY_EMOJI[r]} {r}"
         keyboard.append([InlineKeyboardButton(
             label[:64], callback_data=f"sbornik_card:{int(card['card_id'])}")])
     keyboard.append([InlineKeyboardButton("⬅️ К листам", callback_data="sbornik_menu")])
@@ -3085,6 +3144,7 @@ def candidate_group_chats(user_id, preferred=None):
 
 def complete_sale(auction_id, buyer_id, price=None):
     """Проводит сделку: списывает желуди, передаёт карточку, закрывает лот."""
+    expire_old_auctions()
     auctions = load_auctions()
     if auctions.empty:
         return {"ok": False, "error": "Аукцион пуст."}
@@ -3149,6 +3209,7 @@ def complete_sale(auction_id, buyer_id, price=None):
 
 
 def build_auction_view(auction_id, viewer_id):
+    expire_old_auctions()
     auctions = load_auctions()
     if auctions.empty:
         return None
@@ -3172,7 +3233,6 @@ def build_auction_view(auction_id, viewer_id):
         f"⚔️ Мощь: <b>{fmt_power(card.get('power', 1.0))}</b>\n"
         f"⭐ Сила: <b>{card_score(card):g}</b>\n"
         f"💰 Цена продавца: <b>{int(auction.get('price', 0))}</b> 🌰\n"
-        f"📈 Рекомендуемая цена: <b>{card_price(card)}</b> 🌰\n"
         f"👤 Продавец: {mention_account(auction.get('seller_id'), 'Продавец')}\n"
         f"🌰 У тебя: <b>{balance}</b>"
     )
@@ -3397,7 +3457,6 @@ async def card_auction_callback(update: Update, context: ContextTypes.DEFAULT_TY
         return
     _pending_set(context, "list_auction", card_id=int(card_id))
     text = (f"💰 <b>Выставить на аукцион</b>\n\n{format_card_details(card)}\n\n"
-            f"📈 Рекомендуемая цена: <b>{card_price(card)}</b> 🌰\n\n"
             "Отправь цену в желудях (целое число больше 0).\n"
             "Для отмены: /cancel или кнопка ниже.")
     kb = InlineKeyboardMarkup([[InlineKeyboardButton(
@@ -3880,6 +3939,7 @@ def create_auction_listing(card_id, seller_id, price):
 
 
 def create_auction_offer(auction_id, buyer_id, price):
+    expire_old_auctions()
     auctions = load_auctions()
     m = auctions.index[auctions["auction_id"] == int(auction_id)] if not auctions.empty else []
     if len(m) == 0:
@@ -3935,6 +3995,7 @@ async def auction_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     ensure_account(user.id, username=user.username or user.first_name)
+    expire_old_auctions()
     auctions = load_auctions()
     active = auctions[auctions["status"] == "active"].copy() if not auctions.empty else auctions
     if active.empty:
@@ -3960,6 +4021,7 @@ async def auction_next_callback(update: Update, context: ContextTypes.DEFAULT_TY
         current_id = int(str(query.data).split(":", 1)[1])
     except Exception:
         current_id = 0
+    expire_old_auctions()
     auctions = load_auctions()
     active = auctions[auctions["status"] == "active"].copy() if not auctions.empty else auctions
     if active.empty:
@@ -4021,6 +4083,7 @@ async def auction_offer_callback(update: Update, context: ContextTypes.DEFAULT_T
     except Exception:
         await query.answer()
         return
+    expire_old_auctions()
     auctions = load_auctions()
     m = auctions.index[auctions["auction_id"] == auction_id] if not auctions.empty else []
     if len(m) == 0 or str(auctions.at[m[0], "status"]).strip() != "active":
@@ -5490,9 +5553,16 @@ async def _process_pending_broadcasts(app):
 async def promo_worker(app):
     """Фоновый воркер рассылок. Не требует APScheduler."""
     await asyncio.sleep(2)
+    last_auction_check = 0.0
     while True:
         try:
             await _process_pending_broadcasts(app)
+            if time.monotonic() - last_auction_check >= 300:
+                try:
+                    expire_old_auctions()
+                except Exception:
+                    logger.exception("expire_old_auctions error")
+                last_auction_check = time.monotonic()
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -5659,8 +5729,9 @@ async def loot_claim_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     save_card_drops(drops)
 
     await query.answer("Карта твоя! 🎉")
-    new_text = card_issue_text(user.mention_html(), bug_name,
-                               info['rarity'], info['power'], info['acorns_awarded'])
+    new_text = card_issue_text(user.mention_html(), bug_name, info['rarity'],
+                               info['power'], info['acorns_awarded'],
+                               multiplier=info.get('acorns_multiplier', 1))
     updated = False
     empty_kb = InlineKeyboardMarkup([])
     try:
@@ -5887,7 +5958,7 @@ async def handle_promo_claim(update: Update, context: ContextTypes.DEFAULT_TYPE,
 
     caption = (
         "🎁 <b>Промокод активирован!</b>\n\n"
-        f"{card_issue_text(user.mention_html(), bug_name, rarity, info['power'], info['acorns_awarded'], verb='получил')}\n\n"
+        f"{card_issue_text(user.mention_html(), bug_name, rarity, info['power'], info['acorns_awarded'], verb='получил', multiplier=info.get('acorns_multiplier', 1))}\n\n"
         f"Промокод: <code>{esc(code)}</code> · осталось карточек: <b>{result['left']}</b>"
     )
 
@@ -6243,7 +6314,7 @@ def main():
     if not BOT_TOKEN:
         print("❌ Не задан BOT_TOKEN (переменная окружения).")
         return
-    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.4...\n" + "=" * 40)
+    print("\n" + "=" * 40 + "\n🤖 ЗАПУСК БОТА v3.5...\n" + "=" * 40)
     init_csv_files()
     if not get_bug_list():
         download_and_extract_bugs()
