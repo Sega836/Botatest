@@ -2408,12 +2408,24 @@ def chart_url(config, width=760, height=340):
             + f"&w={width}&h={height}&bkg=white")
 
 
+def _rgba_color(color: str, alpha: float) -> str:
+    """HEX-цвет -> rgba с нужной прозрачностью (так QuickChart точно рисует альфу)."""
+    s = str(color or "#36a64f").strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    try:
+        r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    except Exception:
+        r, g, b = 54, 166, 79
+    return f"rgba({r}, {g}, {b}, {max(0.0, min(1.0, alpha)):.2f})"
+
+
 def _line_dataset(label, values, color):
     return {
         "label": label,
         "data": [int(v) for v in values],
         "borderColor": color,
-        "backgroundColor": color + "33",
+        "backgroundColor": _rgba_color(color, 0.30),
         "fill": True,
         "tension": 0.3,
         "pointRadius": 2,
@@ -2425,7 +2437,7 @@ def _bar_dataset(label, values, color):
     return {
         "label": label,
         "data": [int(v) for v in values],
-        "backgroundColor": color,
+        "backgroundColor": _rgba_color(color, 0.55),
         "borderColor": color,
         "borderWidth": 1,
     }
@@ -5439,8 +5451,7 @@ async def ads_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "📣 <b>СТАТИСТИКА ДЛЯ РЕКЛАМОДАТЕЛЕЙ</b>\n\n"
         f"👥 Людей в группах сейчас: <b>{live['total_members']}</b>\n"
-        f"🏟 Всего групп с ботом: <b>{live['groups_count']}</b>\n"
-        f"🎮 Пользователей бота: <b>{live['total_users']}</b>\n\n"
+        f"🏟 Всего групп с ботом: <b>{live['groups_count']}</b>\n\n"
         f"🕒 Пиковый час активности: <b>{peak:02d}:00–{peak:02d}:59</b> "
         "по Екатеринбургу\n"
         f"📅 Пиковый час за 7 дней: <b>{peak_week:02d}:00–{peak_week:02d}:59</b>\n\n"
